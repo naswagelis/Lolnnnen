@@ -1,8 +1,68 @@
 const http = require('http');
+const fs = require('fs');
+const path = require('path');
 const { WebSocketServer } = require('ws');
 
 const PORT = process.env.PORT || 8080;
 const MAX_PLAYERS = 2;
+// Папка для сохранения прогресса. На Render подключите постоянный диск и укажите DATA_DIR на него,
+// иначе при перезапуске сервера прогресс комнат будет потерян.
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
+const DATA_FILE = path.join(DATA_DIR, 'rooms.json');
+
+// Три постоянные комнаты: они всегда существуют и не удаляются, даже когда пусты
+const FIXED_ROOMS = [
+  { code: 'EASY', name: 'Лёгкая', difficulty: 'normal' },
+  { code: 'MEDIUM', name: 'Средняя', difficulty: 'hard' },
+  { code: 'NIGHTMARE', name: 'Найтмар', difficulty: 'nightmare' }
+];
+
+const rooms = new Map();
+let nextId = 1;
+
+function loadSaved() {
+  try {
+    return JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')) || {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function saveRooms() {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    const out = {};
+    for (const r of rooms.values()) out[r.code] = { progress: r.progress };
+    fs.writeFileSync(DATA_FILE, JSON.stringify(out));
+  } catch (e) {
+    console.error('Не удалось сохранить комнаты:', e.message);
+  }
+}
+
+let saveTimer = null;
+function scheduleSave() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(saveRooms, 300);
+}
+
+function createFixedRooms() {
+  const saved = loadSaved();
+  for (const f of FIXED_ROOMS) {
+    const prog = (saved[f.code] && saved[f.code].progress) || { defeated: [], godIndex: 0 };
+    rooms.set(f.code, {
+      code: f.code,
+      name: f.name,
+      difficulty: f.difficulty,
+      host: f.name,
+      max: MAX_PLAYERS,
+      boss: null,
+      bossHp: null,
+      progress: prog,
+      players: new Map()
+    });
+  }
+}
+createFixedRooms();
 
 const server = http.createServer((req, res) => {
   res.writeHead(200, {
@@ -13,17 +73,6 @@ const server = http.createServer((req, res) => {
 });
 
 const wss = new WebSocketServer({ server });
-
-// roomCode -> { code, host, max, boss, bossHp, players: Map<id, { id, name, ws, state }> }
-const rooms = new Map();
-let nextId = 1;
-
-function makeCode() {
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  let code = '';
-  for (let i = 0; i < 4; i++) code += chars[Math.floor(Math.random() * chars.length)];
-  return rooms.has(code) ? makeCode() : code;
-}
 
 function send(ws, obj) {
   if (ws && ws.readyState === 1) {
@@ -40,7 +89,9 @@ function broadcast(room, obj, excludeId = null) {
 function roomSummary(room) {
   return {
     code: room.code,
-    host: room.host,
+    name: room.name,
+    difficulty: room.difficulty,
+    host: room.name,
     count: room.players.size,
     max: room.max,
     boss: room.boss || null
@@ -57,11 +108,10 @@ function leaveRoom(client) {
   room.players.delete(client.id);
   broadcast(room, { t: 'playerLeft', id: client.id });
 
+  // Постоянные комнаты не удаляются; текущий бой сбрасывается, прогресс остаётся
   if (room.players.size === 0) {
-    rooms.delete(code);
-  } else {
-    const first = room.players.values().next().value;
-    if (first) room.host = first.name;
+    room.boss = null;
+    room.bossHp = null;
   }
 }
 
@@ -87,36 +137,13 @@ wss.on('connection', (ws) => {
     }
 
     if (m.t === 'list') {
-      const list = [...rooms.values()].map(roomSummary);
+      const list = FIXED_ROOMS.map((f) => roomSummary(rooms.get(f.code)));
       return send(ws, { t: 'rooms', rooms: list });
     }
 
+    // Создание своих комнат отключено: есть только три постоянные
     if (m.t === 'create') {
-      leaveRoom(client);
-      const nick = String(m.name || 'Торвин').trim().slice(0, 16) || 'Торвин';
-      client.name = nick;
-      const code = makeCode();
-      const room = {
-        code,
-        host: nick,
-        max: MAX_PLAYERS,
-        boss: null,
-        bossHp: null,
-        players: new Map()
-      };
-      room.players.set(client.id, { id: client.id, name: nick, ws, state: null });
-      client.roomCode = code;
-      rooms.set(code, room);
-
-      return send(ws, {
-        t: 'joined',
-        room: code,
-        you: client.id,
-        slot: 1,
-        players: [],
-        activeBoss: room.boss,
-        bossHp: room.bossHp
-      });
+      return send(ws, { t: 'error', msg: 'Доступны только три комнаты: Лёгкая, Средняя, Найтмар' });
     }
 
     if (m.t === 'join') {
@@ -148,6 +175,8 @@ wss.on('connection', (ws) => {
         you: client.id,
         slot: room.players.size,
         players: existingPlayers,
+        difficulty: room.difficulty,
+        progress: room.progress,
         activeBoss: room.boss,
         bossHp: room.bossHp
       });
@@ -188,14 +217,32 @@ wss.on('connection', (ws) => {
       return;
     }
 
+    // Прогресс боссов комнаты: сохраняем, чтобы он не терялся
+    if (m.t === 'progress') {
+      const defeated = Array.isArray(m.defeated)
+        ? m.defeated.map((g) => String(g).slice(0, 20)).slice(0, 12)
+        : [];
+      const godIndex = Math.max(0, Math.min(12, Number(m.godIndex) || 0));
+      room.progress = { defeated, godIndex };
+      scheduleSave();
+      return;
+    }
+
     if (m.t === 'bossStart') {
       const god = String(m.god || '').trim();
       if (!god) return;
-      if (!room.boss) {
-        room.boss = god;
-        room.bossHp = Number(m.hp) > 0 ? Number(m.hp) : null;
-      }
-      broadcast(room, { t: 'bossStart', god: room.boss, hp: room.bossHp, by: client.id });
+      room.boss = god;
+      room.bossHp = Number(m.hp) > 0 ? Number(m.hp) : null;
+      broadcast(room, { t: 'bossStart', god, hp: room.bossHp, by: client.id });
+      return;
+    }
+
+    if (m.t === 'bossDown') {
+      const god = String(m.god || room.boss || '').trim();
+      if (!god) return;
+      room.boss = null;
+      room.bossHp = null;
+      broadcast(room, { t: 'bossDown', god, by: client.id }, client.id);
       return;
     }
 
@@ -216,6 +263,19 @@ wss.on('connection', (ws) => {
       }
       return;
     }
+
+    if (m.t === 'fx') {
+      broadcast(room, {
+        t: 'fx',
+        k: String(m.k || ''),
+        x: Number(m.x) || 0,
+        z: Number(m.z) || 0,
+        f: Number(m.f) || 0,
+        kind: String(m.kind || 'light'),
+        by: client.id
+      }, client.id);
+      return;
+    }
   });
 
   ws.on('close', () => {
@@ -223,6 +283,10 @@ wss.on('connection', (ws) => {
   });
 });
 
+process.on('SIGTERM', () => { saveRooms(); process.exit(0); });
+process.on('SIGINT', () => { saveRooms(); process.exit(0); });
+
 server.listen(PORT, () => {
   console.log('Torvin WebSocket relay listening on port', PORT);
 });
+            
